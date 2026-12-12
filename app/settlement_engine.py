@@ -1,46 +1,29 @@
-from app.currency_utils import PAISE_PER_RUPEE, as_money, parse_amount
+from app.currency_utils import as_money
+from app.ledger import net_balances
 from app.models import transfer_payload
 
 
-def split_shares(total: int, count: int) -> list[int]:
-    """Split paise into `count` whole-rupee shares; leftover rupees go to the earliest names.
+def _in_group_order(balances: dict[str, int], members: list[str], owed: bool) -> list[list]:
+    """[name, paise] for everyone who owes (or is owed), in the group's order."""
+    wanted = (lambda paise: paise > 0) if owed else (lambda paise: paise < 0)
+    return [[name, abs(balances[name])] for name in members if wanted(balances.get(name, 0))]
 
-    Any sub-rupee remainder (amounts such as 100.50) goes to the first name.
+
+def settle(expenses: list[dict], members: list[str]) -> list[dict]:
+    """Walk debtors in group order, paying creditors in group order.
+
+    Each transfer is the smaller of the two remaining amounts. No one both pays and receives.
     """
-    base = (total // (PAISE_PER_RUPEE * count)) * PAISE_PER_RUPEE
-    shares = [base] * count
-    leftover = total - base * count
-    for index in range(leftover // PAISE_PER_RUPEE):
-        shares[index] += PAISE_PER_RUPEE
-    shares[0] += leftover % PAISE_PER_RUPEE
-    return shares
-
-
-def balances_for(expenses, members) -> dict[str, int]:
-    """Net paise per person: positive means they are owed, negative means they owe."""
-    balances = dict.fromkeys(members, 0)
-    for expense in expenses:
-        total = parse_amount(expense["amount"])
-        balances[expense["payer"]] += total
-        shares = split_shares(total, len(expense["participants"]))
-        for person, share in zip(expense["participants"], shares, strict=True):
-            balances[person] -= share
-    return balances
-
-
-def settle(expenses, members) -> list[dict]:
-    balances = balances_for(expenses, members)
-    debtors = sorted((-amount, name) for name, amount in balances.items() if amount < 0)
-    creditors = sorted((amount, name) for name, amount in balances.items() if amount > 0)
+    balances = net_balances(expenses)
+    debtors = _in_group_order(balances, members, owed=False)
+    creditors = _in_group_order(balances, members, owed=True)
     transfers = []
     i = j = 0
     while i < len(debtors) and j < len(creditors):
-        owed, debtor = debtors[i]
-        due, creditor = creditors[j]
-        paid = min(owed, due)
-        transfers.append(transfer_payload(debtor, creditor, as_money(paid)))
-        debtors[i] = (owed - paid, debtor)
-        creditors[j] = (due - paid, creditor)
-        i += debtors[i][0] == 0
-        j += creditors[j][0] == 0
+        paid = min(debtors[i][1], creditors[j][1])
+        transfers.append(transfer_payload(debtors[i][0], creditors[j][0], as_money(paid)))
+        debtors[i][1] -= paid
+        creditors[j][1] -= paid
+        i += debtors[i][1] == 0
+        j += creditors[j][1] == 0
     return transfers

@@ -24,7 +24,8 @@ Python 3.11+ (use 3.12 or 3.13; 3.15 cannot build the pinned `pydantic-core`).
 | `app/routes_groups.py` | `POST /groups`, `GET /groups/{id}`. |
 | `app/routes_expenses.py` | `POST /groups/{id}/expenses`, `GET .../settlement`, `GET .../summary`. |
 | `app/validation.py` | Request-body checks (`check_group`, `check_expense`, ...). Every refusal is a `BadRequest`. |
-| `app/settlement_engine.py` | `split_shares` (whole-rupee split), `balances_for`, `settle` (who pays whom). |
+| `app/ledger.py` | `split_shares(total, participants, counts)` (whole-rupee split with the rotating leftover rupee) and `net_balances(expenses)` (net paise per person, expenses in recorded order). |
+| `app/settlement_engine.py` | `settle`: walks debtors then creditors in group order, each transfer the smaller remaining amount. |
 | `app/currency_utils.py` | `parse_amount` (string → integer paise, refuses bad input) and `as_money` (paise → `"34.00"`). |
 | `app/db.py` | SQLite access via the `connection()` context manager (parameterized SQL, commit/rollback, always closes). |
 | `app/exceptions.py` | `NotFound` (404) and `BadRequest` (400) plus `register_handlers`. |
@@ -38,8 +39,16 @@ Database path comes from env `SPLITBILL_DB` (tests and the demo set it to a temp
 ## Hard rules (from the spec)
 
 - Amounts are **strings with two decimals**: `"100.00"`. Responses use the same form.
-- Split in **whole rupees**. Leftover ₹1s go to the **earliest** names in the participant list, one each.
-  `100.00` over Dev, Rhea, Asha → Dev 34, Rhea 33, Asha 33.
+- Split in **whole rupees**. Each person has a running **count of leftover rupees received** on earlier
+  expenses in the group. This expense's leftover ₹1s go, one each, to the participants with the
+  **smallest count**. **Ties go to the earlier name on this expense's list** (always, not just when
+  counts are equal). People not on the expense are skipped for that bill.
+  First dinner, `100.00` over Dev, Rhea, Asha → Dev 34, Rhea 33, Asha 33. Same dinner again → Rhea 34.
+- **Under ₹1 is not a leftover rupee**: it stays with the first name on that expense and does **not**
+  change their count (`10.50` over Rhea, Dev → Rhea 5.50, Dev 5.00, counts unchanged).
+- Settlement = the net of every expense, in recorded order. Walk people who owe in **group order**,
+  paying people who are owed in **group order**; each transfer is the smaller of the two remaining
+  amounts. Never order by amount. No one both pays and receives.
 - The payer is owed the full amount, then owes their own share like everyone else.
   Paying only for yourself creates **no transfer**.
 - Omitted `participants` on an expense = the whole group, **in the group's order**.
@@ -64,8 +73,10 @@ Database path comes from env `SPLITBILL_DB` (tests and the demo set it to a temp
 
 - Names are stored exactly as given (no trimming); blank or whitespace-only names are refused.
 - Amounts accept digits with up to two decimals (`"7"`, `"12.5"`, `"100.00"`). Signs, exponents, currency symbols, `NaN` and 3+ decimals are `400`.
-- Sub-rupee amounts (e.g. `100.50` over 3) give the whole-rupee split first; the leftover paise land on the first name.
+- Sub-rupee amounts (e.g. `100.50` over 3): whole-rupee split first; the leftover paise land on the first name on that expense and never change a count.
 - Duplicate names in a group or in an expense's participants are refused.
+- The leftover count is recomputed from all stored expenses on every settlement (nothing is persisted), so it always matches the expense list.
+- The upstream repo has more than one branch (`main`, `smartdevs`). `SPEC.md` changed on `smartdevs`; after any pull, re-read `SPEC.md` and diff it against these notes.
 - `python -m app.demo` and `seed_data.py` are workshop helpers; `demo.py` is excluded from coverage.
 
 If you find a new spec violation, add it here until it is fixed and tested.
@@ -93,6 +104,7 @@ uvicorn app.main:create_app --factory --reload
 
 ### Add a test
 
+- Leftover-rupee and settlement-order rules: `tests/test_rotation.py` (unit tests on `split_shares` with explicit `counts`, plus API tests).
 - Use a `TestClient(create_app())` with `SPLITBILL_DB` pointed at `tmp_path` via `monkeypatch.setenv` (see the `client` fixture in `tests/test_spec_contract.py`).
 - Name the test after the rule it pins. Assert on status code **and** body.
 - Cover refusals: accept `400` or `422`, never `500`.

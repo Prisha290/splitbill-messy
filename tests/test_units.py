@@ -8,10 +8,11 @@ from fastapi.testclient import TestClient
 from app import config, db
 from app.currency_utils import as_money, parse_amount
 from app.exceptions import BadRequest
+from app.ledger import net_balances, split_shares
 from app.main import create_app
 from app.models import expense_payload, group_payload, transfer_payload
 from app.notifications import format_summary
-from app.settlement_engine import balances_for, settle, split_shares
+from app.settlement_engine import settle
 from app.validation import check_expense, check_group, check_participants
 
 
@@ -64,19 +65,20 @@ def test_as_money_always_has_two_decimals():
 
 
 def test_split_shares_gives_leftover_rupees_to_earlier_names():
-    assert split_shares(10000, 3) == [3400, 3300, 3300]
-    assert split_shares(1100, 3) == [400, 400, 300]
-    assert split_shares(1000, 1) == [1000]
+    assert split_shares(10000, ["A", "B", "C"], {}) == [3400, 3300, 3300]
+    assert split_shares(1100, ["A", "B", "C"], {}) == [400, 400, 300]
+    assert split_shares(1000, ["A"], {}) == [1000]
 
 
 def test_split_shares_always_sums_to_the_total():
     for total in (1, 99, 100, 101, 10050, 99999):
         for count in range(1, 8):
-            assert sum(split_shares(total, count)) == total
+            people = [str(n) for n in range(count)]
+            assert sum(split_shares(total, people, {})) == total
 
 
 def test_split_shares_puts_sub_rupee_remainder_on_the_first_name():
-    assert split_shares(10050, 3) == [3450, 3300, 3300]
+    assert split_shares(10050, ["A", "B", "C"], {}) == [3450, 3300, 3300]
 
 
 def test_balances_net_to_zero():
@@ -84,7 +86,7 @@ def test_balances_net_to_zero():
         {"payer": "A", "amount": "100.00", "participants": ["A", "B", "C"]},
         {"payer": "B", "amount": "30.00", "participants": ["A", "B"]},
     ]
-    balances = balances_for(expenses, ["A", "B", "C"])
+    balances = net_balances(expenses)
     assert sum(balances.values()) == 0
 
 
@@ -94,7 +96,7 @@ def test_settle_clears_every_balance():
         {"payer": "B", "amount": "60.00", "participants": ["A", "B", "C"]},
     ]
     members = ["A", "B", "C"]
-    net = balances_for(expenses, members)
+    net = net_balances(expenses)
     for transfer in settle(expenses, members):
         paid = parse_amount(transfer["amount"])
         net[transfer["from"]] += paid
